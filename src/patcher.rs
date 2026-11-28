@@ -6,8 +6,6 @@ use windows::Win32::System::{
     Threading::GetCurrentProcess,
 };
 
-use crate::suspended_thread::SuspendedThreads;
-
 pub struct CodePatcher {
     address: usize,
     original: Vec<u8>,
@@ -16,16 +14,8 @@ pub struct CodePatcher {
 impl CodePatcher {
     pub unsafe fn apply(address: usize, replacement: &[u8]) -> Result<Self> {
         ensure!(!replacement.is_empty(), "Empty code patch");
-        let frozen = match SuspendedThreads::suspend_others() {
-            Ok(guard) => Some(guard),
-            Err(error) => {
-                crate::console::log!("[patch] thread freeze skipped: {error:#}");
-                None
-            }
-        };
         let original = slice::from_raw_parts(address as *const u8, replacement.len()).to_vec();
         write_code(address, replacement).context("Cannot apply code patch")?;
-        drop(frozen);
         Ok(Self { address, original })
     }
 

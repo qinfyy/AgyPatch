@@ -11,12 +11,11 @@ use std::{
 use anyhow::{bail, Context, Result};
 #[cfg(debug_assertions)]
 use windows::{
-    core::w,
     Win32::{
         System::{
             Console::{
                 AllocConsole, FreeConsole, GetConsoleMode, GetConsoleWindow, GetStdHandle,
-                SetConsoleOutputCP, SetConsoleTitleW, SetStdHandle, CONSOLE_MODE, STD_ERROR_HANDLE,
+                SetConsoleOutputCP, SetStdHandle, CONSOLE_MODE, STD_ERROR_HANDLE,
                 STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
             },
         },

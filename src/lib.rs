@@ -23,11 +23,13 @@ unsafe fn initialize() -> Result<()> {
     if let Err(error) = console::attach() {
         console::log!("[console] initialization failed: {error:#}");
     }
-    console::log!("AgyPatch - Antigravity login patch");
-    console::log!("Bypasses the ineligible-tier early return in authclient.ValidateAndOnboardAccount");
 
+    console::log!("AgyPatch, Made by Cyt");
+
+    let suspended_threads = suspended_thread::SuspendedThreads::suspend_others()?;
     let mut manager = ModuleManager::default();
     manager.enable(AgyContext::<Login>::new(HOST_MODULE))?;
+    drop(suspended_threads);
     *MODULE_MANAGER
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Some(manager);
