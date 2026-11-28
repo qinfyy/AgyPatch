@@ -1,8 +1,6 @@
 use std::collections::HashMap;
-
 use anyhow::Result;
-
-use crate::patch::CodePatch;
+use crate::patcher::CodePatcher;
 
 mod login;
 
@@ -51,7 +49,7 @@ pub trait AgyModule {
 
 pub struct AgyContext<T> {
     pub module_name: &'static str,
-    pub patches: Vec<CodePatch>,
+    pub patches: Vec<CodePatcher>,
     _phantom: std::marker::PhantomData<T>,
 }
 

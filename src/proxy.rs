@@ -1,5 +1,11 @@
-use std::{collections::HashMap, ffi::CString, mem::transmute, sync::OnceLock};
-
+use std::{
+    arch::naked_asm,
+    ffi::c_void,
+    sync::{
+        atomic::{AtomicPtr, Ordering},
+        OnceLock,
+    },
+};
 use windows::{
     core::{PCSTR, PCWSTR},
     Win32::{
@@ -11,73 +17,69 @@ use windows::{
     },
 };
 
-/// `STATUS_UNSUCCESSFUL`：真实模块无法解析时的返回值。
-const RESOLVE_FAILED: usize = 0xC000_0001;
+static DBGHELP: OnceLock<Option<HMODULE>> = OnceLock::new();
 
-type Trampoline = unsafe extern "system" fn(
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-) -> usize;
-
-struct SystemDll {
-    name: &'static str,
-    table: OnceLock<HashMap<&'static str, usize>>,
-}
-
-impl SystemDll {
-    const fn new(name: &'static str) -> Self {
-        Self {
-            name,
-            table: OnceLock::new(),
-        }
-    }
-
-    fn originals(&self, exports: &[&'static str]) -> &HashMap<&'static str, usize> {
-        self.table.get_or_init(|| unsafe { resolve(self.name, exports) })
-    }
-
-    fn address(&self, exports: &[&'static str], symbol: &'static str) -> Option<usize> {
-        self.originals(exports).get(symbol).copied()
-    }
-}
-
-static DBGHELP: SystemDll = SystemDll::new("dbghelp.dll");
-
-/// 在打补丁之前解析导出，避免首个调用点（可能位于加载器锁内）现场加载 DLL。
 pub fn warm_up() {
-    DBGHELP.originals(DBGHELP_EXPORTS);
-}
-
-unsafe fn resolve(name: &str, exports: &[&'static str]) -> HashMap<&'static str, usize> {
-    let mut resolved = HashMap::with_capacity(exports.len());
-    let Some(module) = load_system_dll(name) else {
-        crate::console::log!("[proxy] cannot load System32\\{name}");
-        return resolved;
-    };
-    for symbol in exports {
-        let Ok(c_name) = CString::new(*symbol) else {
-            continue;
-        };
-        if let Some(address) = GetProcAddress(module, PCSTR(c_name.as_ptr() as *const u8)) {
-            resolved.insert(*symbol, address as usize);
+    let mut resolved = 0;
+    for &(name, slot) in DBGHELP_EXPORTS {
+        if let Some(address) = unsafe { resolve_export(name.as_ptr()) } {
+            slot.store(address, Ordering::Release);
+            resolved += 1;
         }
     }
-    if resolved.len() != exports.len() {
-        crate::console::log!(
-            "[proxy] {name}: resolved {} of {} exports",
-            resolved.len(),
-            exports.len()
-        );
+    if resolved != DBGHELP_EXPORTS.len() {
+        crate::console::log!("[proxy] dbghelp.dll: resolved {resolved} of {} exports", DBGHELP_EXPORTS.len());
     }
-    resolved
+}
+
+unsafe fn resolve_export(name: *const u8) -> Option<*mut c_void> {
+    let module = DBGHELP.get_or_init(|| load_system_dll("dbghelp.dll")).as_ref()?;
+    GetProcAddress(*module, PCSTR(name)).map(|address| address as *mut c_void)
+}
+
+unsafe extern "system" fn resolve_lazy(name: *const u8, slot: &AtomicPtr<c_void>) -> *mut c_void {
+    let Some(address) = resolve_export(name) else {
+        // An unknown signature cannot return a fabricated status safely.
+        std::process::abort();
+    };
+    slot.store(address, Ordering::Release);
+    address
+}
+
+// The slow path preserves all Windows x64 argument registers and the caller's stack.
+#[unsafe(naked)]
+unsafe extern "system" fn resolve_trampoline() {
+    naked_asm!(
+        ".seh_proc {trampoline}",
+        "sub rsp, 0x88",
+        ".seh_stackalloc 0x88",
+        ".seh_endprologue",
+        "mov [rsp + 0x20], rcx",
+        "mov [rsp + 0x28], rdx",
+        "mov [rsp + 0x30], r8",
+        "mov [rsp + 0x38], r9",
+        "movdqu [rsp + 0x40], xmm0",
+        "movdqu [rsp + 0x50], xmm1",
+        "movdqu [rsp + 0x60], xmm2",
+        "movdqu [rsp + 0x70], xmm3",
+        "mov rcx, r11",
+        "mov rdx, r10",
+        "call {resolve}",
+        "mov r11, rax",
+        "mov rcx, [rsp + 0x20]",
+        "mov rdx, [rsp + 0x28]",
+        "mov r8, [rsp + 0x30]",
+        "mov r9, [rsp + 0x38]",
+        "movdqu xmm0, [rsp + 0x40]",
+        "movdqu xmm1, [rsp + 0x50]",
+        "movdqu xmm2, [rsp + 0x60]",
+        "movdqu xmm3, [rsp + 0x70]",
+        "add rsp, 0x88",
+        "jmp r11",
+        ".seh_endproc",
+        trampoline = sym resolve_trampoline,
+        resolve = sym resolve_lazy,
+    );
 }
 
 unsafe fn load_system_dll(name: &str) -> Option<HMODULE> {
@@ -88,269 +90,50 @@ unsafe fn load_system_dll(name: &str) -> Option<HMODULE> {
     }
     let mut path: Vec<u16> = buffer[..length].to_vec();
     path.extend(format!("\\{name}\0").encode_utf16());
-    // 绝对路径 + 改变后的搜索顺序，保证解析到 System32 里的原件。
     LoadLibraryExW(PCWSTR(path.as_ptr()), None, LOAD_WITH_ALTERED_SEARCH_PATH).ok()
 }
 
-/// 每个导出生成一个 `#[no_mangle]` 跳板。
 macro_rules! forward_exports {
-    ($dll:expr, $exports:expr, $($symbol:ident),* $(,)?) => {
+    ($($symbol:ident),* $(,)?) => {
+        const DBGHELP_EXPORTS: &[(&[u8], &AtomicPtr<c_void>)] = &[
+            $(($symbol::NAME, &$symbol::ORIGINAL)),*
+        ];
+
         $(
+            #[allow(non_snake_case)]
+            mod $symbol {
+                use super::*;
+
+                pub(super) static NAME: &[u8] = concat!(stringify!($symbol), "\0").as_bytes();
+                pub(super) static ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(resolve as *mut c_void);
+
+                #[unsafe(naked)]
+                unsafe extern "system" fn resolve() {
+                    naked_asm!(
+                        "lea r10, [rip + {slot}]",
+                        "mov r11, [rip + {name}]",
+                        "jmp {trampoline}",
+                        slot = sym ORIGINAL,
+                        name = sym NAME,
+                        trampoline = sym resolve_trampoline,
+                    );
+                }
+            }
+
+            #[unsafe(naked)]
             #[no_mangle]
             #[allow(non_snake_case)]
-            pub unsafe extern "system" fn $symbol(
-                a: usize,
-                b: usize,
-                c: usize,
-                d: usize,
-                e: usize,
-                f: usize,
-                g: usize,
-                h: usize,
-                i: usize,
-                j: usize,
-            ) -> usize {
-                match $dll.address($exports, stringify!($symbol)) {
-                    Some(address) => {
-                        let original: Trampoline = transmute(address);
-                        original(a, b, c, d, e, f, g, h, i, j)
-                    }
-                    None => RESOLVE_FAILED,
-                }
+            pub unsafe extern "system" fn $symbol() {
+                naked_asm!(
+                    "jmp qword ptr [rip + {slot}]",
+                    slot = sym $symbol::ORIGINAL,
+                );
             }
         )*
     };
 }
 
-
-const DBGHELP_EXPORTS: &[&str] = &[
-    "DbgHelpCreateUserDump",
-    "DbgHelpCreateUserDumpW",
-    "EnumDirTree",
-    "EnumDirTreeW",
-    "EnumerateLoadedModules",
-    "EnumerateLoadedModules64",
-    "EnumerateLoadedModulesEx",
-    "EnumerateLoadedModulesExW",
-    "EnumerateLoadedModulesW64",
-    "ExtensionApiVersion",
-    "FindDebugInfoFile",
-    "FindDebugInfoFileEx",
-    "FindDebugInfoFileExW",
-    "FindExecutableImage",
-    "FindExecutableImageEx",
-    "FindExecutableImageExW",
-    "FindFileInPath",
-    "FindFileInSearchPath",
-    "GetSymLoadError",
-    "GetTimestampForLoadedLibrary",
-    "ImageDirectoryEntryToData",
-    "ImageDirectoryEntryToDataEx",
-    "ImagehlpApiVersion",
-    "ImagehlpApiVersionEx",
-    "ImageNtHeader",
-    "ImageRvaToSection",
-    "ImageRvaToVa",
-    "MakeSureDirectoryPathExists",
-    "MiniDumpReadDumpStream",
-    "MiniDumpWriteDump",
-    "RangeMapAddPeImageSections",
-    "RangeMapCreate",
-    "RangeMapFree",
-    "RangeMapRead",
-    "RangeMapRemove",
-    "RangeMapWrite",
-    "RemoveInvalidModuleList",
-    "ReportSymbolLoadSummary",
-    "SearchTreeForFile",
-    "SearchTreeForFileW",
-    "SetCheckUserInterruptShared",
-    "SetSymLoadError",
-    "StackWalk",
-    "StackWalk64",
-    "StackWalkEx",
-    "SymAddrIncludeInlineTrace",
-    "SymAddSourceStream",
-    "SymAddSourceStreamA",
-    "SymAddSourceStreamW",
-    "SymAddSymbol",
-    "SymAddSymbolW",
-    "SymAllocDiaString",
-    "SymCleanup",
-    "SymCompareInlineTrace",
-    "SymDeleteSymbol",
-    "SymDeleteSymbolW",
-    "SymEnumerateModules",
-    "SymEnumerateModules64",
-    "SymEnumerateModulesW64",
-    "SymEnumerateSymbols",
-    "SymEnumerateSymbols64",
-    "SymEnumerateSymbolsW",
-    "SymEnumerateSymbolsW64",
-    "SymEnumLines",
-    "SymEnumLinesW",
-    "SymEnumProcesses",
-    "SymEnumSourceFiles",
-    "SymEnumSourceFilesW",
-    "SymEnumSourceFileTokens",
-    "SymEnumSourceLines",
-    "SymEnumSourceLinesW",
-    "SymEnumSym",
-    "SymEnumSymbols",
-    "SymEnumSymbolsEx",
-    "SymEnumSymbolsExW",
-    "SymEnumSymbolsForAddr",
-    "SymEnumSymbolsForAddrW",
-    "SymEnumSymbolsW",
-    "SymEnumTypes",
-    "SymEnumTypesByName",
-    "SymEnumTypesByNameW",
-    "SymEnumTypesW",
-    "SymFindDebugInfoFile",
-    "SymFindDebugInfoFileW",
-    "SymFindExecutableImage",
-    "SymFindExecutableImageW",
-    "SymFindFileInPath",
-    "SymFindFileInPathW",
-    "SymFreeDiaString",
-    "SymFromAddr",
-    "SymFromAddrW",
-    "SymFromIndex",
-    "SymFromIndexW",
-    "SymFromInlineContext",
-    "SymFromInlineContextW",
-    "SymFromName",
-    "SymFromNameW",
-    "SymFromToken",
-    "SymFromTokenW",
-    "SymFunctionTableAccess",
-    "SymFunctionTableAccess64",
-    "SymFunctionTableAccess64AccessRoutines",
-    "SymGetDiaSession",
-    "SymGetExtendedOption",
-    "SymGetFileLineOffsets64",
-    "SymGetHomeDirectory",
-    "SymGetHomeDirectoryW",
-    "SymGetLineFromAddr",
-    "SymGetLineFromAddr64",
-    "SymGetLineFromAddrEx",
-    "SymGetLineFromAddrW64",
-    "SymGetLineFromInlineContext",
-    "SymGetLineFromInlineContextW",
-    "SymGetLineFromName",
-    "SymGetLineFromName64",
-    "SymGetLineFromNameEx",
-    "SymGetLineFromNameW64",
-    "SymGetLineNext",
-    "SymGetLineNext64",
-    "SymGetLineNextEx",
-    "SymGetLineNextW64",
-    "SymGetLinePrev",
-    "SymGetLinePrev64",
-    "SymGetLinePrevEx",
-    "SymGetLinePrevW64",
-    "SymGetModuleBase",
-    "SymGetModuleBase64",
-    "SymGetModuleInfo",
-    "SymGetModuleInfo64",
-    "SymGetModuleInfoW",
-    "SymGetModuleInfoW64",
-    "SymGetOmapBlockBase",
-    "SymGetOmaps",
-    "SymGetOptions",
-    "SymGetScope",
-    "SymGetScopeW",
-    "SymGetSearchPath",
-    "SymGetSearchPathW",
-    "SymGetSourceFile",
-    "SymGetSourceFileChecksum",
-    "SymGetSourceFileChecksumW",
-    "SymGetSourceFileFromToken",
-    "SymGetSourceFileFromTokenW",
-    "SymGetSourceFileToken",
-    "SymGetSourceFileTokenW",
-    "SymGetSourceFileW",
-    "SymGetSourceVarFromToken",
-    "SymGetSourceVarFromTokenW",
-    "SymGetSymbolFile",
-    "SymGetSymbolFileW",
-    "SymGetSymFromAddr",
-    "SymGetSymFromAddr64",
-    "SymGetSymFromName",
-    "SymGetSymFromName64",
-    "SymGetSymNext",
-    "SymGetSymNext64",
-    "SymGetSymPrev",
-    "SymGetSymPrev64",
-    "SymGetTypeFromName",
-    "SymGetTypeFromNameW",
-    "SymGetTypeInfo",
-    "SymGetTypeInfoEx",
-    "SymGetUnwindInfo",
-    "SymInitialize",
-    "SymInitializeW",
-    "SymLoadModule",
-    "SymLoadModule64",
-    "SymLoadModuleEx",
-    "SymLoadModuleExW",
-    "SymMatchFileName",
-    "SymMatchFileNameW",
-    "SymMatchString",
-    "SymMatchStringA",
-    "SymMatchStringW",
-    "SymNext",
-    "SymNextW",
-    "SymPrev",
-    "SymPrevW",
-    "SymQueryInlineTrace",
-    "SymRefreshModuleList",
-    "SymRegisterCallback",
-    "SymRegisterCallback64",
-    "SymRegisterCallbackW64",
-    "SymRegisterFunctionEntryCallback",
-    "SymRegisterFunctionEntryCallback64",
-    "SymSearch",
-    "SymSearchW",
-    "SymSetContext",
-    "SymSetDiaSession",
-    "SymSetExtendedOption",
-    "SymSetHomeDirectory",
-    "SymSetHomeDirectoryW",
-    "SymSetOptions",
-    "SymSetParentWindow",
-    "SymSetScopeFromAddr",
-    "SymSetScopeFromIndex",
-    "SymSetScopeFromInlineContext",
-    "SymSetSearchPath",
-    "SymSetSearchPathW",
-    "SymSrvDeltaName",
-    "SymSrvDeltaNameW",
-    "SymSrvGetFileIndexes",
-    "SymSrvGetFileIndexesW",
-    "SymSrvGetFileIndexInfo",
-    "SymSrvGetFileIndexInfoW",
-    "SymSrvGetFileIndexString",
-    "SymSrvGetFileIndexStringW",
-    "SymSrvGetSupplement",
-    "SymSrvGetSupplementW",
-    "SymSrvIsStore",
-    "SymSrvIsStoreW",
-    "SymSrvStoreFile",
-    "SymSrvStoreFileW",
-    "SymSrvStoreSupplement",
-    "SymSrvStoreSupplementW",
-    "SymUnDName",
-    "SymUnDName64",
-    "SymUnloadModule",
-    "SymUnloadModule64",
-    "UnDecorateSymbolName",
-    "UnDecorateSymbolNameW",
-    "WinDbgExtensionDllInit",
-];
-
 forward_exports!(
-    DBGHELP,
-    DBGHELP_EXPORTS,
     DbgHelpCreateUserDump,
     DbgHelpCreateUserDumpW,
     EnumDirTree,

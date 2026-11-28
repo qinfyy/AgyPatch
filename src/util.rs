@@ -6,7 +6,6 @@ use std::{
     simd::{cmp::SimdPartialEq, Simd},
     time::Instant,
 };
-
 use anyhow::{ensure, Context, Result};
 use windows::{
     core::PCWSTR,

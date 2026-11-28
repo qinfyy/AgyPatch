@@ -11,7 +11,7 @@ use std::{
 use anyhow::{bail, Context, Result};
 #[cfg(debug_assertions)]
 use windows::{
-    core::{w, PCWSTR},
+    core::w,
     Win32::{
         System::{
             Console::{
@@ -19,7 +19,6 @@ use windows::{
                 SetConsoleOutputCP, SetConsoleTitleW, SetStdHandle, CONSOLE_MODE, STD_ERROR_HANDLE,
                 STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
             },
-            Diagnostics::Debug::OutputDebugStringW,
         },
         UI::WindowsAndMessaging::{
             IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOP,
@@ -57,7 +56,6 @@ pub unsafe fn attach() -> Result<()> {
         allocated?;
     }
 
-    SetConsoleTitleW(w!("agyPatch"))?;
     SetConsoleOutputCP(65001)?;
     let output = OpenOptions::new()
         .write(true)
@@ -90,9 +88,6 @@ pub fn write(message: Arguments<'_>) {
     if let Some(output) = OUTPUT.get() {
         let mut output = output.lock().unwrap_or_else(|error| error.into_inner());
         let _ = writeln!(output, "{message}\r");
-    } else {
-        let message: Vec<u16> = format!("{message}\n\0").encode_utf16().collect();
-        unsafe { OutputDebugStringW(PCWSTR(message.as_ptr())) };
     }
 }
 

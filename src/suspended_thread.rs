@@ -3,7 +3,6 @@ use std::{
     marker::PhantomData,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
-
 use anyhow::{ensure, Context, Result};
 use windows::{
     core::s,

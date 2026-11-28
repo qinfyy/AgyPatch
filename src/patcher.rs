@@ -1,5 +1,4 @@
 use std::{ffi::c_void, ptr, slice};
-
 use anyhow::{ensure, Context, Result};
 use windows::Win32::System::{
     Diagnostics::Debug::FlushInstructionCache,
@@ -9,12 +8,12 @@ use windows::Win32::System::{
 
 use crate::suspended_thread::SuspendedThreads;
 
-pub struct CodePatch {
+pub struct CodePatcher {
     address: usize,
     original: Vec<u8>,
 }
 
-impl CodePatch {
+impl CodePatcher {
     pub unsafe fn apply(address: usize, replacement: &[u8]) -> Result<Self> {
         ensure!(!replacement.is_empty(), "Empty code patch");
         let frozen = match SuspendedThreads::suspend_others() {
@@ -39,7 +38,7 @@ impl CodePatch {
     }
 }
 
-impl Drop for CodePatch {
+impl Drop for CodePatcher {
     fn drop(&mut self) {
         if let Err(error) = unsafe { self.restore() } {
             crate::console::log!("[patch] restore failed: {error:#}");

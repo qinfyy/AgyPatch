@@ -1,8 +1,7 @@
 use anyhow::{ensure, Context, Result};
-
 use super::{AgyContext, AgyModule, ModuleType};
 use crate::{
-    patch::CodePatch,
+    patcher::CodePatcher,
     util::{self, CallSite},
 };
 
@@ -38,7 +37,7 @@ impl AgyModule for AgyContext<Login> {
         let end = range.end.min(function.saturating_add(0x2000)); // 搜索窗口
         let branch = find_reject_branch(function, end)?;
         self.patches
-            .push(CodePatch::apply(branch, &FALL_THROUGH)?);
+            .push(CodePatcher::apply(branch, &FALL_THROUGH)?);
         crate::console::log!("[login] authclient.ValidateAndOnboardAccount: rejected-tier branch disabled at {branch:#x}");
         Ok(())
     }
