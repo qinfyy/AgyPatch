@@ -2,70 +2,64 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 
-use crate::interceptor::Interceptor;
+use crate::patch::CodePatch;
 
-mod ccp_blocker;
-mod http;
-mod misc;
-mod security;
-mod winhttp;
+mod login;
 
-pub use ccp_blocker::CcpBlocker;
-pub use http::Http;
-pub use misc::Misc;
-pub use security::Security;
-pub use winhttp::WinHttp;
+pub use login::Login;
 
 #[derive(Default)]
 pub struct ModuleManager {
-    modules: HashMap<ModuleType, Box<dyn MhyModule>>,
+    modules: HashMap<ModuleType, Box<dyn AgyModule>>,
 }
 unsafe impl Sync for ModuleManager {}
 unsafe impl Send for ModuleManager {}
 
 impl ModuleManager {
-    pub unsafe fn enable(&mut self, module: impl MhyModule + 'static) {
+    pub unsafe fn enable(&mut self, module: impl AgyModule + 'static) -> Result<()> {
         let mut boxed_module = Box::new(module);
-        boxed_module.init().unwrap();
+        anyhow::ensure!(
+            !self.modules.contains_key(&boxed_module.get_module_type()),
+            "Module is already enabled"
+        );
+        boxed_module.init()?;
         self.modules
             .insert(boxed_module.get_module_type(), boxed_module);
+        Ok(())
     }
 
     #[allow(dead_code)]
-    pub unsafe fn disable(&mut self, module_type: ModuleType) {
+    pub unsafe fn disable(&mut self, module_type: ModuleType) -> Result<()> {
         let module = self.modules.remove(&module_type);
         if let Some(mut module) = module {
-            module.as_mut().de_init().unwrap();
+            module.as_mut().de_init()?;
         }
+        Ok(())
     }
 }
 
 #[derive(Copy, Clone, Hash, PartialEq, Eq)]
 pub enum ModuleType {
-    Http,
-    Security,
-    Misc,
-    CcpBlocker,
-    WinHttp,
+    Login,
 }
 
-pub trait MhyModule {
+pub trait AgyModule {
     unsafe fn init(&mut self) -> Result<()>;
     unsafe fn de_init(&mut self) -> Result<()>;
     fn get_module_type(&self) -> ModuleType;
 }
 
-pub struct MhyContext<T> {
-    pub assembly_name: &'static str,
-    pub interceptor: Interceptor,
+pub struct AgyContext<T> {
+    pub module_name: &'static str,
+    pub patches: Vec<CodePatch>,
     _phantom: std::marker::PhantomData<T>,
 }
 
-impl<T> MhyContext<T> {
-    pub const fn new(assembly_name: &'static str) -> Self {
+impl<T> AgyContext<T> {
+    pub const fn new(module_name: &'static str) -> Self {
         Self {
-            assembly_name,
-            interceptor: Interceptor::new(),
+            module_name,
+            patches: Vec::new(),
             _phantom: std::marker::PhantomData,
         }
     }
