@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use anyhow::Result;
 use crate::patcher::CodePatcher;
 
+mod gateway;
 mod login;
 
+pub use gateway::Gateway;
 pub use login::Login;
 
 #[derive(Default)]
@@ -38,6 +40,7 @@ impl ModuleManager {
 
 #[derive(Copy, Clone, Hash, PartialEq, Eq)]
 pub enum ModuleType {
+    Gateway,
     Login,
 }
 

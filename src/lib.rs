@@ -11,7 +11,7 @@ mod proxy;
 mod suspended_thread;
 mod util;
 
-use modules::{AgyContext, Login, ModuleManager};
+use modules::{AgyContext, Gateway, Login, ModuleManager};
 
 const HOST_MODULE: &str = "language_server.exe";
 
@@ -29,11 +29,12 @@ unsafe fn initialize() -> Result<()> {
     let suspended_threads = suspended_thread::SuspendedThreads::suspend_others()?;
     let mut manager = ModuleManager::default();
     manager.enable(AgyContext::<Login>::new(HOST_MODULE))?;
+    manager.enable(AgyContext::<Gateway>::new(HOST_MODULE))?;
     drop(suspended_threads);
     *MODULE_MANAGER
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Some(manager);
-    console::log!("[patch] {HOST_MODULE} login patch applied");
+    console::log!("[patch] {HOST_MODULE} modules initialized");
     Ok(())
 }
 
